@@ -747,7 +747,6 @@ class AvcDecoder:
         self._prepend_sps_next_idr = False
         self.on_hard_reset = None
         # AVC444 LC=2 chroma-upgrade support
-        self._dec2 = None
         self._avc444_y = None
         self._avc444_u = None
         self._avc444_v = None
@@ -781,9 +780,6 @@ class AvcDecoder:
     def close(self):
         if self._ctx is not None:
             self._ctx = None
-        if self._dec2 is not None:
-            self._dec2.close()
-            self._dec2 = None
 
     def flush(self):
         """Flush decoder buffers while preserving the codec context.
@@ -813,8 +809,6 @@ class AvcDecoder:
         """
         self._decode_count = 0
         self._null_count = 0
-        if self._dec2 is not None:
-            self._dec2.flush()
 
     def request_keyframe(self):
         """Enter IDR-wait state without flushing the codec context.
@@ -840,8 +834,6 @@ class AvcDecoder:
         self._needs_keyframe = True
         self._keyframe_wait_count = 0
         self._keyframe_wait_start = 0.0
-        if self._dec2 is not None:
-            self._dec2.request_keyframe()
 
     def _parse_and_cache_nals(self, h264_data):
         """Single-pass NAL unit scanner: return NAL type list and update SPS/PPS cache.
@@ -905,8 +897,8 @@ class AvcDecoder:
         so those headers are prepended to the next IDR, giving the fresh
         decoder the codec context it needs to decode the server's bare IDRs.
 
-        After 3 hard resets we permanently fall back to the software decoder
-        to avoid an infinite reset loop if hardware acceleration is broken.
+        Hardware acceleration is retried on each reset; the RDPGFX layer owns
+        the reconnect limit.
         """
         self._hw_reset_count += 1
         log.debug("AVC: hard reset #%d (%s, recreating decoder)"
@@ -1010,12 +1002,12 @@ class AvcDecoder:
         """Decode AVC444/AVC444v2 bitmap stream.
 
         LC values:
-          0 = both luma (YUV420) and chroma streams present; primes aux decoder
+          0 = both luma (YUV420) and chroma streams present
           1 = luma stream only
-          2 = chroma-upgrade only; combined with cached luma via aux decoder
+          2 = chroma-upgrade only; decoded on the same H.264 sequence
 
         Returns BGRA numpy array (dest_height, dest_width, 4), b"" sentinel
-        when LC=2 cannot be decoded (aux decoder not yet primed), or None on
+        when LC=2 cannot be decoded, or None on
         failure.
         """
         if len(data) < 4:
@@ -1051,19 +1043,17 @@ class AvcDecoder:
             return None
 
         frame = self._decode_h264(h264_data)
-        if frame is None:
-            return None
-
-        self._cache_stream1_yuv(frame)
-
-        result = self._frame_to_bgra(frame, dest_width, dest_height)
+        result = None
+        if frame is not None:
+            self._cache_stream1_yuv(frame)
+            result = self._frame_to_bgra(frame, dest_width, dest_height)
 
         if lc == 0 and cbAvc420Stream1 < len(rest):
             stream2_data = rest[cbAvc420Stream1:]
             if stream2_data:
                 _r2, h264_data2 = self._parse_avc420_stream(stream2_data)
                 if h264_data2 and len(h264_data2) > 0:
-                    self._prime_aux_decoder(h264_data2)
+                    self._advance_auxiliary_sequence(h264_data2)
 
         return result
 
@@ -1073,7 +1063,7 @@ class AvcDecoder:
         LC values:
           0 = both luma (YUV420) and chroma streams present
           1 = luma stream only
-          2 = chroma-upgrade; combined with cached luma when aux decoder is ready
+          2 = chroma-upgrade; combined with cached luma
 
         Returns BGRA bytes (dest_width * dest_height * 4), b"" sentinel when
         LC=2 cannot yet be decoded, or None on failure.
@@ -1098,24 +1088,12 @@ class AvcDecoder:
         self._avc444_h = frame.height
         self._avc444_y_updated_at = time.monotonic()
 
-    def _prime_aux_decoder(self, h264_data):
-        """Feed stream2 data to the auxiliary decoder to advance past its IDR."""
-        dec2 = self._get_aux_decoder()
+    def _advance_auxiliary_sequence(self, h264_data):
+        """Decode stream2 with the shared context, discarding only its output."""
         try:
-            dec2._decode_h264(h264_data)
+            self._decode_h264(h264_data)
         except Exception as e:
-            log.debug("AVC444: aux decoder prime error: %s" % e)
-            if dec2._hw_error_count >= dec2._HW_ERROR_THRESHOLD:
-                dec2.close()
-                self._dec2 = None
-
-    def _get_aux_decoder(self):
-        """Lazy-initialize the auxiliary H.264 decoder for stream2."""
-        if self._dec2 is None:
-            self._dec2 = AvcDecoder()
-            self._dec2.on_hard_reset = lambda: self.on_hard_reset() if self.on_hard_reset else None
-            log.debug("AVC444: auxiliary decoder initialized")
-        return self._dec2
+            log.debug("AVC444: auxiliary sequence decode error: %s" % e)
 
     # Maximum age of the Y-plane cache before an LC=2 combine is suppressed.
     # Mirrors grdp's avc444YStaleness (500 ms).  When the main decoder is
@@ -1130,9 +1108,6 @@ class AvcDecoder:
         decoder is not yet primed, the luma cache is empty, or the luma cache
         is stale (main decoder likely stalling).
         """
-        if self._dec2 is None:
-            log.debug("AVC444: LC=2 skipped (aux decoder not yet initialized)")
-            return b""
         if self._avc444_y is None:
             log.debug("AVC444: LC=2 skipped (no cached luma)")
             return b""
@@ -1150,7 +1125,7 @@ class AvcDecoder:
             return b""
 
         try:
-            aux_frame = self._dec2._decode_h264(h264_data)
+            aux_frame = self._decode_h264(h264_data)
         except Exception as e:
             log.debug("AVC444: LC=2 aux decode error: %s" % e)
             return b""

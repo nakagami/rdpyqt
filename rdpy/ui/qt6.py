@@ -362,6 +362,7 @@ class RDPClientQt(RDPClientObserver, QAdaptor):
         elif button == QtCore.Qt.MouseButton.MiddleButton:
             buttonNumber = 3
         x, y = int(e.pos().x()), int(e.pos().y())
+        x, y = self._widget.scalePointerCoords(x, y)
         reactor.callFromThread(self._controller.sendPointerEvent, x, y, buttonNumber, isPressed)
 
     def sendMouseMoveCoords(self, x, y):
@@ -370,6 +371,7 @@ class RDPClientQt(RDPClientObserver, QAdaptor):
         @param x: x position
         @param y: y position
         """
+        x, y = self._widget.scalePointerCoords(x, y)
         reactor.callFromThread(self._controller.sendPointerEvent, x, y, 0, False)
 
     # Mapping from macOS native key codes (kVK_xxx) to RDP scan codes.
@@ -779,6 +781,8 @@ class QRemoteDesktop(QtWidgets.QWidget):
         #adaptor use to send
         self._adaptor = adaptor
         self._buffer = None
+        self._remoteWidth = width
+        self._remoteHeight = height
         #bind mouse event
         self.setMouseTracking(True)
         self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
@@ -889,6 +893,8 @@ class QRemoteDesktop(QtWidgets.QWidget):
         @param height: {int} height of widget
         """
         self._programmaticResize = True
+        self._remoteWidth = width
+        self._remoteHeight = height
         QtWidgets.QWidget.resize(self, width, height)
 
     def resizeEvent(self, event):
@@ -910,6 +916,20 @@ class QRemoteDesktop(QtWidgets.QWidget):
         if w > 0 and h > 0:
             self._pendingSize = (w, h)
             self._resizeTimer.start(500)
+
+    def scalePointerCoords(self, x, y):
+        if self._buffer is None or self._buffer.isNull():
+            return x, y
+        local_w, local_h = self.width(), self.height()
+        remote_w, remote_h = self._remoteWidth, self._remoteHeight
+        if local_w <= 0 or local_h <= 0:
+            return x, y
+        sx = round(x * max(1, remote_w) / local_w)
+        sy = round(y * max(1, remote_h) / local_h)
+        return (
+            max(0, min(max(0, remote_w - 1), sx)),
+            max(0, min(max(0, remote_h - 1), sy)),
+        )
 
     def _handleResizeTimeout(self):
         """

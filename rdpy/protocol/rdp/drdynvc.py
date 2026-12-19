@@ -182,8 +182,6 @@ class DrdynvcLayer(LayerAutomata):
         self._avcHardResetTime = 0.0     # monotonic; time of FIRST AVC hard reset (0 = none)
         self._avcDecoderBrokenNotified = False  # True once reconnect callback has been fired
         self._avcSoftResetCount = 0      # soft resets attempted since last successful decode
-        self._lastLC2RecvTime = 0.0      # monotonic; time of most recent LC=2 frame arrival
-        self._auxDecoderBrokenTime = 0.0 # monotonic; when LC=2 aux decoder first went stuck (0=ok)
         self._decoderBrokenCallback = None
         self._avc444Disabled = False
         # Queue depth hint for flow control (MS-RDPEGFX 2.2.2.8)
@@ -718,8 +716,6 @@ class DrdynvcLayer(LayerAutomata):
         self._avcHardResetTime = 0.0
         self._avcDecoderBrokenNotified = False
         self._avcSoftResetCount = 0
-        self._lastLC2RecvTime = 0.0
-        self._auxDecoderBrokenTime = 0.0
         # Do NOT reset _totalFramesDecoded here — the server's frame IDs
         # continue across RESET_GRAPHICS, so our cumulative count must too.
         # FreeRDP only resets on CAPS_CONFIRM, not RESET_GRAPHICS.
@@ -1046,9 +1042,7 @@ class DrdynvcLayer(LayerAutomata):
         """Called by AvcDecoder immediately after a hard reset.
 
         Idempotent: only the *first* hard reset starts the reconnect countdown.
-        Subsequent resets (e.g. aux decoder resetting shortly after the main
-        decoder reset) do NOT restart the clock — mirrors grdp's
-        startAuxDecoderBrokenTimer() which is a no-op when already running.
+        Subsequent resets do not restart the clock.
 
         After _AVC_SOFT_RESET_LIMIT resets without a successful decode,
         triggers an immediate reconnect — mirrors grdp's maybeNotifyDecoderBroken
@@ -1087,9 +1081,7 @@ class DrdynvcLayer(LayerAutomata):
     # from 30 to 104 (log confirmed) before a second request could go out.
     _AVC_REFRESH_COOLDOWN = 5.0
     # Also trigger recovery when this many consecutive null frames accumulate.
-    # NOTE: _AVC_FREEZE_MIN_SECS was intentionally removed: it caused the count
-    # trigger to miss when LC=2 (aux decoder) successes kept resetting
-    # _avcLastSuccessTime, masking the main decoder's null run.  The startup
+    # NOTE: _AVC_FREEZE_MIN_SECS was intentionally removed. The startup
     # guard (_avcLastSuccessTime == 0.0 → return) already prevents false
     # positives during initialisation.
     _AVC_NULL_FRAME_THRESHOLD = 30
@@ -1133,13 +1125,6 @@ class DrdynvcLayer(LayerAutomata):
 
     def _renderAvc444(self, surfaceId, left, top, width, height, data):
         """Decode and render AVC444/AVC444v2 (H.264 YUV444) bitmap data."""
-        # Record LC=2 arrival unconditionally (even when aux decoder can't decode it).
-        # Used to distinguish an active-LC=2-only server from a truly idle/AVC420 server.
-        # Mirrors grdp's lastLC2RecvTime tracking in decodeAVC444LC2.
-        if len(data) >= 4:
-            _lc = (struct.unpack_from('<I', data, 0)[0] >> 30) & 0x03
-            if _lc == 2:
-                self._lastLC2RecvTime = time.monotonic()
         decoder = self._getAvcDecoder()
         if decoder is None:
             return
@@ -1150,8 +1135,8 @@ class DrdynvcLayer(LayerAutomata):
                 self._onAvcNoOutput()
                 return
             if isinstance(bgra_arr, bytes):
-                # b"" sentinel: LC=2 frame not yet decodable (aux decoder not
-                # primed, no cached luma, or Y cache stale — main decoder likely
+                # b"" sentinel: LC=2 frame not yet decodable (no cached luma
+                # or Y cache stale — main decoder likely
                 # stalling).  Do NOT update _avcLastSuccessTime: the luma decoder
                 # may be the source of a freeze, and LC=2 frames arriving
                 # independently should not mask it.
@@ -1173,34 +1158,10 @@ class DrdynvcLayer(LayerAutomata):
                         if self._requestRefreshCallback is not None:
                             self._requestRefreshCallback()
                 #
-                # However, if the main decoder is working (recent _avcLastSuccessTime)
-                # but LC=2 keeps returning the sentinel, the aux decoder is stuck in
-                # IDR-wait — the server will never send a fresh stream2 IDR without a
-                # reconnect.  Mirror grdp's auxDecoderBrokenTimer: arm a one-shot
-                # _AVC_RECONNECT_TIMEOUT timer; if LC=2 is still broken when it fires,
-                # trigger a full reconnect.
-                if not self._avcDecoderBrokenNotified and self._avcLastSuccessTime > 0.0:
-                    now = time.monotonic()
-                    if now - self._avcLastSuccessTime < self._AVC_RECONNECT_TIMEOUT:
-                        # Main decoder recently active — aux is the broken one.
-                        if self._auxDecoderBrokenTime == 0.0:
-                            self._auxDecoderBrokenTime = now
-                        elif now - self._auxDecoderBrokenTime >= self._AVC_RECONNECT_TIMEOUT:
-                            self._avcDecoderBrokenNotified = True
-                            log.warning(
-                                "RDPGFX: AVC444 aux decoder stuck %.0fs"
-                                " (server sending LC=2 only) — triggering reconnect"
-                                % (now - self._auxDecoderBrokenTime))
-                            if self._decoderBrokenCallback is not None:
-                                self._decoderBrokenCallback()
-                    else:
-                        # Main decoder also stalled; _onAvcNoOutput handles reconnect.
-                        self._auxDecoderBrokenTime = 0.0
                 return
             self._avcLastSuccessTime = time.monotonic()
             self._avcHardResetTime = 0.0  # decoder recovered; cancel reconnect countdown
             self._avcSoftResetCount = 0   # reset soft-reset counter on success
-            self._auxDecoderBrokenTime = 0.0  # aux decoder working; cancel broken timer
             self._blitToSurface(surfaceId, left, top, width, height, bgra_arr)
             if surfaceId in self._surfaceOutputMap:
                 ox, oy = self._surfaceOutputMap[surfaceId]
@@ -1226,25 +1187,9 @@ class DrdynvcLayer(LayerAutomata):
            for an IDR after a decode error or stall.  Non-IDR frames are silently
            dropped by AvcDecoder._decode_h264(); we simply return here.
 
-        2. **VideoToolbox null-frame stall** (needs_keyframe=False): the decoder
-           is silently returning null for P-frames.  This happens on macOS when
-           VideoToolbox is temporarily overloaded or buffering.  We:
-             a. call decoder.flush() to reset null-frame counters,
-             b. call decoder.request_keyframe() to enter IDR-wait state so
-                P-frames are dropped (mirrors grdp's needsKeyFrame pattern),
-             c. send ONE ForceRefresh IDR request per _AVC_REFRESH_COOLDOWN.
-           We do NOT hard-reset the decoder because:
-             - Hard reset destroys VideoToolbox's reference-frame chain.
-             - VideoToolbox null stalls are often transient and self-resolve
-               without intervention (confirmed in logs: frames 10–15 stalled
-               then resumed on their own).
-             - If an IDR request causes the server to send an IDR, the
-               decoder — still holding its full codec context — processes it
-               naturally without needing recreation.
-           When request_keyframe() is set, _keyframe_wait_count grows until
-           _KEYFRAME_WAIT_LIMIT (900 frames ≈ 30 s) triggers _hard_reset(),
-           which destroys/recreates the decoder and fires on_hard_reset for
-           another ForceRefresh — a full recovery fallback.
+        2. **VideoToolbox null-frame stall** (needs_keyframe=False): wait for
+           the decoder output count to cross the threshold, then recreate the
+           shared AVC decoder and request a fresh IDR.
         """
         # While waiting for IDR (after InvalidDataError or stall detection),
         # frames are silently dropped — this is not a new freeze state.
@@ -1257,26 +1202,14 @@ class DrdynvcLayer(LayerAutomata):
             # after the reconnect timeout, trigger a full reconnect.
             # This handles the "server ignores ForceRefresh" deadlock.
             #
-            # Use a shorter timeout when the server is actively sending LC=2
-            # frames: if it is sending data but not responding to IDR requests,
-            # it is definitively stuck and a full reconnect is the only fix.
-            # "Active" = LC=2 received within the last 2 s.
-            # Quieter servers (static screen or no LC=2) get the full timeout.
             if self._avcHardResetTime > 0.0 and not self._avcDecoderBrokenNotified:
-                lc2_age = (now - self._lastLC2RecvTime
-                           if self._lastLC2RecvTime > 0.0 else float('inf'))
-                server_active = lc2_age < 2.0
-                reconnect_timeout = (self._AVC_RECONNECT_TIMEOUT / 2
-                                     if server_active
-                                     else self._AVC_RECONNECT_TIMEOUT)
+                reconnect_timeout = self._AVC_RECONNECT_TIMEOUT
                 if now - self._avcHardResetTime >= reconnect_timeout:
                     self._avcDecoderBrokenNotified = True
                     log.warning(
                         "RDPGFX: AVC still frozen %.0fs after hard reset"
-                        " — triggering reconnect (lastLC2=%.1fs ago%s)"
-                        % (reconnect_timeout,
-                           lc2_age if lc2_age != float('inf') else -1.0,
-                           ", server active" if server_active else ""))
+                        " — triggering reconnect"
+                        % reconnect_timeout)
                     if self._decoderBrokenCallback is not None:
                         self._decoderBrokenCallback()
                     return
@@ -1291,7 +1224,6 @@ class DrdynvcLayer(LayerAutomata):
             return  # No successful decode yet; normal during startup
 
         now = time.monotonic()
-        frozen_for = now - self._avcLastSuccessTime
 
         # Don't trigger stall recovery when the server isn't actively sending
         # video packets — a static screen produces no frames but the decoder is
@@ -1310,9 +1242,8 @@ class DrdynvcLayer(LayerAutomata):
         if now - self._avcLastRefreshTime < self._AVC_REFRESH_COOLDOWN:
             return  # Cooldown: avoid spamming the server
 
-        trigger_reason = 'count(%d)' % null_count
-        log.debug("RDPGFX: AVC stall [%s], soft-resetting decoder and requesting refresh"
-                  % trigger_reason)
+        log.debug("RDPGFX: AVC stall [count=%d], resetting decoder and requesting refresh"
+                  % null_count)
         self._avcLastRefreshTime = now
 
         if self._avcDecoder is not None:
