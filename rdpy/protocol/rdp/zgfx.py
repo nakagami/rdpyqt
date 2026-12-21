@@ -6,6 +6,7 @@ Based on FreeRDP's zgfx.c implementation (MS-RDPEGFX 3.3.8.2).
 import rdpy.core.log as log
 
 ZGFX_HISTORY_SIZE = 2500000
+ZGFX_MAX_OUTPUT_SIZE = 64 * 1024 * 1024
 PACKET_COMPRESSED = 0x20
 
 # Full Huffman token table from FreeRDP zgfx.c / MS-RDPEGFX 3.3.8.2
@@ -76,41 +77,59 @@ class ZgfxDecompressor:
         self._history = bytearray(ZGFX_HISTORY_SIZE)
         self._hist_idx = 0
 
-    def decompress_segment(self, data):
+    def reset(self):
+        self._history = bytearray(ZGFX_HISTORY_SIZE)
+        self._hist_idx = 0
+
+    def decompress_segment(self, data, output_limit=ZGFX_MAX_OUTPUT_SIZE):
         """Decompress a single ZGFX segment (after descriptor byte).
         data starts with the flags/header byte."""
         if len(data) < 1:
             return b''
+        if output_limit <= 0 or output_limit > ZGFX_MAX_OUTPUT_SIZE:
+            raise ValueError("ZGFX output limit is out of range")
 
         flags = data[0]
         payload = data[1:]
 
         if flags & PACKET_COMPRESSED:
-            return self._decompress_compressed(payload)
+            try:
+                return self._decompress_compressed(payload, output_limit)
+            except Exception:
+                self.reset()
+                raise
         else:
             # Uncompressed: bulk-copy to history and return
             n = len(payload)
+            if n > output_limit:
+                raise ValueError("ZGFX uncompressed segment exceeds output limit")
             if n > 0:
                 hist = self._history
                 idx = self._hist_idx
-                space = ZGFX_HISTORY_SIZE - idx
-                if n <= space:
-                    hist[idx:idx + n] = payload
-                    self._hist_idx = idx + n
+                if n >= ZGFX_HISTORY_SIZE:
+                    hist[:] = payload[-ZGFX_HISTORY_SIZE:]
+                    self._hist_idx = 0
                 else:
-                    hist[idx:idx + space] = payload[:space]
-                    rest = n - space
-                    hist[0:rest] = payload[space:]
-                    self._hist_idx = rest
+                    space = ZGFX_HISTORY_SIZE - idx
+                    if n <= space:
+                        hist[idx:idx + n] = payload
+                        self._hist_idx = idx + n
+                    else:
+                        hist[idx:] = payload[:space]
+                        rest = n - space
+                        hist[:rest] = payload[space:]
+                        self._hist_idx = rest
                 if self._hist_idx >= ZGFX_HISTORY_SIZE:
                     self._hist_idx %= ZGFX_HISTORY_SIZE
             return bytes(payload)
 
-    def _decompress_compressed(self, data):
+    def _decompress_compressed(self, data, output_limit=ZGFX_MAX_OUTPUT_SIZE):
         """Decompress RDP8 compressed data (FreeRDP zgfx_decompress_segment).
         The last byte is the padding bit count, not compressed data."""
         if len(data) < 1:
             return b''
+        if output_limit <= 0 or output_limit > ZGFX_MAX_OUTPUT_SIZE:
+            raise ValueError("ZGFX output limit is out of range")
 
         # Last byte = number of padding bits to subtract
         # Total valid bits = (len-1)*8 - lastByte  (MS-RDPEGFX 3.3.8.1)
@@ -153,12 +172,18 @@ class ZgfxDecompressor:
                 break
 
             plen, vbits, ttype, vbase = entry
+            if bits_remaining < plen:
+                break
             bits_remaining -= plen
             n_bits_current -= plen
             bits_current &= (1 << n_bits_current) - 1 if n_bits_current > 0 else 0
 
             if ttype == 0:
                 # Literal
+                if bits_remaining < vbits:
+                    break
+                if len(out) >= output_limit:
+                    raise ValueError("ZGFX literal output exceeds limit")
                 if vbits > 0:
                     while n_bits_current < vbits:
                         bits_current = (bits_current << 8)
@@ -179,6 +204,8 @@ class ZgfxDecompressor:
                 out.append(value)
             else:
                 # Match or Unencoded
+                if bits_remaining < vbits:
+                    break
                 if vbits > 0:
                     while n_bits_current < vbits:
                         bits_current = (bits_current << 8)
@@ -229,6 +256,8 @@ class ZgfxDecompressor:
                             bits_current &= (1 << n_bits_current) - 1 if n_bits_current > 0 else 0
                             if bit != 1:
                                 break
+                            if count > output_limit // 2:
+                                raise ValueError("ZGFX match length exceeds output limit")
                             count *= 2
                             extra += 1
                             if extra >= 32 or bits_remaining < 1:
@@ -248,6 +277,8 @@ class ZgfxDecompressor:
 
                     if count <= 0:
                         continue
+                    if count > output_limit - len(out):
+                        raise ValueError("ZGFX match output exceeds limit")
 
                     # output_match — batch copy from history
                     src_idx = (hist_idx + hist_size - distance) % hist_size
@@ -287,7 +318,11 @@ class ZgfxDecompressor:
                     bits_current = 0
                     if count <= 0:
                         continue
+                    if count > output_limit - len(out):
+                        raise ValueError("ZGFX unencoded output exceeds limit")
                     # Bulk copy raw bytes
+                    if count > num_data_bytes - input_pos:
+                        break
                     end_pos = min(input_pos + count, num_data_bytes)
                     chunk = input_data[input_pos:end_pos]
                     actual = len(chunk)

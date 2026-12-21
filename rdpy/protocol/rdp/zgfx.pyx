@@ -7,6 +7,7 @@ Same public API as zgfx.py; shadows it when compiled.
 import rdpy.core.log as log
 
 ZGFX_HISTORY_SIZE = 2500000
+ZGFX_MAX_OUTPUT_SIZE = 64 * 1024 * 1024
 PACKET_COMPRESSED = 0x20
 
 # ---------------------------------------------------------------------------
@@ -99,36 +100,49 @@ cdef class ZgfxDecompressor:
         self._history = bytearray(ZGFX_HISTORY_SIZE)
         self._hist_idx = 0
 
-    def decompress_segment(self, data):
+    def decompress_segment(self, data, Py_ssize_t output_limit=ZGFX_MAX_OUTPUT_SIZE):
         """Decompress a single ZGFX segment (after descriptor byte)."""
         cdef int n, idx, space, rest
         if len(data) < 1:
             return b''
+        if output_limit <= 0 or output_limit > ZGFX_MAX_OUTPUT_SIZE:
+            raise ValueError("ZGFX output limit is out of range")
 
         flags = data[0]
         payload = data[1:]
 
         if flags & PACKET_COMPRESSED:
-            return self._decompress_compressed(payload)
+            try:
+                return self._decompress_compressed(payload, output_limit)
+            except Exception:
+                self.reset()
+                raise
         else:
             n = len(payload)
+            if n > output_limit:
+                raise ValueError("ZGFX uncompressed segment exceeds output limit")
             if n > 0:
                 hist = self._history
                 idx = self._hist_idx
-                space = ZGFX_HISTORY_SIZE - idx
-                if n <= space:
-                    hist[idx:idx + n] = payload
-                    self._hist_idx = idx + n
+                if n >= ZGFX_HISTORY_SIZE:
+                    hist[:] = payload[-ZGFX_HISTORY_SIZE:]
+                    self._hist_idx = 0
                 else:
-                    hist[idx:idx + space] = payload[:space]
-                    rest = n - space
-                    hist[0:rest] = payload[space:]
-                    self._hist_idx = rest
+                    space = ZGFX_HISTORY_SIZE - idx
+                    if n <= space:
+                        hist[idx:idx + n] = payload
+                        self._hist_idx = idx + n
+                    else:
+                        hist[idx:] = payload[:space]
+                        rest = n - space
+                        hist[:rest] = payload[space:]
+                        self._hist_idx = rest
                 if self._hist_idx >= ZGFX_HISTORY_SIZE:
                     self._hist_idx %= ZGFX_HISTORY_SIZE
             return bytes(payload)
 
-    cpdef bytes _decompress_compressed(self, data):
+    cpdef bytes _decompress_compressed(
+            self, data, Py_ssize_t output_limit=ZGFX_MAX_OUTPUT_SIZE):
         """Hot-path: decompress one RDP8 compressed segment."""
         cdef:
             # Bit accumulator — never needs more than 9+24 = 33 bits; ull is safe
@@ -142,8 +156,8 @@ cdef class ZgfxDecompressor:
             int hist_size = ZGFX_HISTORY_SIZE
             # Per-token
             int plen, vbits, ttype, vbase, peek
-            int value, distance, count, bit, extra
-            int src_idx, space, actual, b, i
+            int value, distance, bit, extra
+            Py_ssize_t count, src_idx, space, actual, b, i
             # Memoryviews for zero-overhead array access
             const unsigned char[:] in_view
             unsigned char[:] hist_view
@@ -151,6 +165,8 @@ cdef class ZgfxDecompressor:
 
         if len(data) < 1:
             return b''
+        if output_limit <= 0 or output_limit > ZGFX_MAX_OUTPUT_SIZE:
+            raise ValueError("ZGFX output limit is out of range")
 
         num_data_bytes = len(data) - 1
         padding_bits = data[num_data_bytes]   # last byte = padding count
@@ -188,6 +204,8 @@ cdef class ZgfxDecompressor:
             ttype = entry.ttype
             vbase = entry.vbase
 
+            if bits_remaining < plen:
+                break
             bits_remaining  -= plen
             n_bits_current  -= plen
             if n_bits_current > 0:
@@ -197,6 +215,10 @@ cdef class ZgfxDecompressor:
 
             if ttype == 0:
                 # ---- Literal ----
+                if bits_remaining < vbits:
+                    break
+                if len(out) >= output_limit:
+                    raise ValueError("ZGFX literal output exceeds limit")
                 if vbits > 0:
                     while n_bits_current < vbits:
                         bits_current = (bits_current << 8)
@@ -222,6 +244,8 @@ cdef class ZgfxDecompressor:
 
             else:
                 # ---- Match or Unencoded ----
+                if bits_remaining < vbits:
+                    break
                 if vbits > 0:
                     while n_bits_current < vbits:
                         bits_current = (bits_current << 8)
@@ -283,6 +307,8 @@ cdef class ZgfxDecompressor:
                                 bits_current = 0
                             if bit != 1:
                                 break
+                            if count > output_limit // 2:
+                                raise ValueError("ZGFX match length exceeds output limit")
                             count *= 2
                             extra += 1
                             if extra >= 32 or bits_remaining < 1:
@@ -305,6 +331,8 @@ cdef class ZgfxDecompressor:
 
                     if count <= 0:
                         continue
+                    if count > output_limit - len(out):
+                        raise ValueError("ZGFX match output exceeds limit")
 
                     # Copy from history
                     src_idx = (hist_idx + hist_size - distance) % hist_size
@@ -349,6 +377,10 @@ cdef class ZgfxDecompressor:
                     bits_current = 0
                     if count <= 0:
                         continue
+                    if count > output_limit - len(out):
+                        raise ValueError("ZGFX unencoded output exceeds limit")
+                    if count > num_data_bytes - input_pos:
+                        break
                     # Bulk copy raw bytes (avoid bytes intermediate — causes
                     # "an integer is required" when assigning bytes to unsigned char[:])
                     actual = min(count, num_data_bytes - input_pos)

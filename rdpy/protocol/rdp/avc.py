@@ -1182,7 +1182,10 @@ class AvcDecoder:
         if frame is None:
             return None
 
-        return self._frame_to_bgra(frame, dest_width, dest_height, regions=regions)
+        # The converter may only populate the advertised dirty rectangles.
+        # We currently blit the complete frame into the surface, so a partial
+        # conversion would overwrite pixels outside those rectangles.
+        return self._frame_to_bgra(frame, dest_width, dest_height)
 
     def decode_avc420(self, data, dest_width, dest_height):
         """Decode AVC420 bitmap stream.
@@ -1261,15 +1264,16 @@ class AvcDecoder:
 
         # LC=0 or LC=1: decode stream1 and cache YUV planes for future LC=2.
         if lc == 0:
-            if cbAvc420Stream1 > len(rest):
+            # cbAvc420EncodedBitstream1 counts from the AVC444 header itself,
+            # including the four-byte LC/length field.  rest starts after it.
+            stream1_length = cbAvc420Stream1 - 4
+            if stream1_length < 0 or stream1_length > len(rest):
                 log.warning("AVC444: stream1 size %d exceeds data %d" %
                             (cbAvc420Stream1, len(rest)))
                 return None
-            stream1_data = rest[:cbAvc420Stream1]
+            stream1_data = rest[:stream1_length]
         elif lc == 1:
             stream1_data = rest
-            if cbAvc420Stream1 > 0 and cbAvc420Stream1 <= len(rest):
-                stream1_data = rest[:cbAvc420Stream1]
         else:
             log.warning("AVC444: unexpected LC value %d" % lc)
             return None
@@ -1285,8 +1289,8 @@ class AvcDecoder:
             result = self._frame_to_bgra(frame, dest_width, dest_height)
 
         # Keep the auxiliary subframe on the same H.264 reference sequence.
-        if lc == 0 and cbAvc420Stream1 < len(rest):
-            stream2_data = rest[cbAvc420Stream1:]
+        if lc == 0 and stream1_length < len(rest):
+            stream2_data = rest[stream1_length:]
             if stream2_data:
                 _r2, h264_data2 = self._parse_avc420_stream(stream2_data)
                 if h264_data2 and len(h264_data2) > 0:
@@ -1673,8 +1677,6 @@ class AvcDecoder:
                 fmt in ('yuv420p', 'yuvj420p', 'nv12')):
             bgra = _frame_to_bgra_regions(frame, fmt, regions, src_h, src_w)
             if bgra is not None:
-                if self._decode_count <= 1:
-                    self._save_debug_frame(bgra, dest_width, dest_height)
                 return bgra
 
         # Full-frame path: direct BT.601 YUV→BGRA without swscale.
@@ -1687,31 +1689,13 @@ class AvcDecoder:
             bgra = frame.reformat(format='bgra').to_ndarray()
 
         if src_w == dest_width and src_h == dest_height:
-            if self._decode_count <= 1:
-                self._save_debug_frame(bgra, dest_width, dest_height)
             return bgra
 
         copy_w = min(src_w, dest_width)
         copy_h = min(src_h, dest_height)
         out = np.zeros((dest_height, dest_width, 4), dtype=np.uint8)
         out[:copy_h, :copy_w] = bgra[:copy_h, :copy_w]
-        if self._decode_count <= 1:
-            self._save_debug_frame(out, dest_width, dest_height)
         return out
-
-    def _save_debug_frame(self, bgra_array, width, height):
-        """Save a BGRA numpy array as PNG for diagnostic inspection."""
-        try:
-            from PIL import Image
-            # BGRA → RGBA for PIL
-            rgba = bgra_array.copy()
-            rgba[:, :, 0], rgba[:, :, 2] = bgra_array[:, :, 2].copy(), bgra_array[:, :, 0].copy()
-            img = Image.fromarray(rgba[:height, :width], 'RGBA')
-            path = '/tmp/rdpyqt_frame_%d.png' % self._decode_count
-            img.save(path)
-            log.debug("AVC: saved diagnostic frame to %s" % path)
-        except Exception as e:
-            log.debug("AVC: could not save diagnostic frame: %s" % e)
 
 
 def is_available():

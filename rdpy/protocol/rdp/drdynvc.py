@@ -31,7 +31,7 @@ from rdpy.core.layer import LayerAutomata
 import rdpy.core.log as log
 from rdpy.protocol.rdp.rfx_progressive import RfxProgressiveDecoder
 from rdpy.protocol.rdp.rfx import RfxDecoder
-from rdpy.protocol.rdp.zgfx import ZgfxDecompressor
+from rdpy.protocol.rdp.zgfx import ZgfxDecompressor, ZGFX_MAX_OUTPUT_SIZE
 from rdpy.protocol.rdp.nscodec import decode_nscodec
 from rdpy.protocol.rdp import avc as avc_module
 
@@ -161,9 +161,11 @@ class DrdynvcLayer(LayerAutomata):
         self._surfaces = {}            # surfaceId -> (width, height, pixelFormat)
         self._surfaceData = {}         # surfaceId -> bytearray (BGRA pixel buffer)
         self._surfaceOutputMap = {}    # surfaceId -> (outputOriginX, outputOriginY)
+        self._surfaceOutputScale = {}  # surfaceId -> (targetWidth, targetHeight)
         self._currentFrameId = 0
         self._totalFramesDecoded = 0
         self._lastFrameTime = 0.0      # monotonic time of last END_FRAME (for stats)
+        self._gfxQueuedFrames = 0
         self._resetWidth = 0
         self._resetHeight = 0
         # RFX Progressive decoder
@@ -184,10 +186,6 @@ class DrdynvcLayer(LayerAutomata):
         self._avcSoftResetCount = 0      # soft resets attempted since last successful decode
         self._decoderBrokenCallback = None
         self._avc444Disabled = False
-        # Queue depth hint for flow control (MS-RDPEGFX 2.2.2.8)
-        # Tells the server to pace video frame rate and bitrate, preventing
-        # the single-threaded reactor from being flooded and starving audio.
-        self._queueDepthHint = 15
         # Bitmap cache: cacheSlot -> (width, height, bytearray BGRA data)
         self._gfxCache = {}
         # ClearCodec VBAR and glyph caches (persistent across decode calls, matching grdp)
@@ -547,6 +545,10 @@ class DrdynvcLayer(LayerAutomata):
                 return None
             segmentCount, = struct.unpack_from('<H', data, 1)
             uncompressedSize, = struct.unpack_from('<I', data, 3)
+            if uncompressedSize > ZGFX_MAX_OUTPUT_SIZE:
+                log.warning("RDPGFX: multipart output size %d exceeds limit %d" %
+                            (uncompressedSize, ZGFX_MAX_OUTPUT_SIZE))
+                return None
             offset = 7
             result = bytearray()
             for i in range(segmentCount):
@@ -559,10 +561,19 @@ class DrdynvcLayer(LayerAutomata):
                 segData = data[offset:offset + segSize]
                 offset += segSize
                 try:
-                    result.extend(self._zgfx.decompress_segment(segData))
+                    remaining = uncompressedSize - len(result)
+                    if remaining <= 0:
+                        return None
+                    result.extend(self._zgfx.decompress_segment(segData, remaining))
+                    if len(result) > uncompressedSize:
+                        return None
                 except Exception as e:
                     log.warning("RDPGFX: ZGFX decompress error (multi seg %d): %s" % (i, e))
                     return None
+            if len(result) != uncompressedSize:
+                log.warning("RDPGFX: multipart output length %d does not match advertised %d" %
+                            (len(result), uncompressedSize))
+                return None
             return bytes(result)
         else:
             log.warning("RDPGFX: unknown segmented data descriptor 0x%02x" % descriptor)
@@ -598,7 +609,7 @@ class DrdynvcLayer(LayerAutomata):
         if pdus:
             self._processGfxPduQueue(pdus, 0)
 
-    def _processGfxPduQueue(self, pdus, idx):
+    def _processGfxPduQueue(self, pdus, idx, frames_enqueued=False):
         """Process GFX PDUs, yielding to the reactor only between frames.
 
         A single RDPGFX frame spans three PDUs: START_FRAME, WIRE_TO_SURFACE,
@@ -613,13 +624,21 @@ class DrdynvcLayer(LayerAutomata):
         heavy Progressive-RFX tile decodes.  AVC/H264 decodes are fast (~10–30 ms)
         so no intra-frame yield is needed.
         """
+        if not frames_enqueued:
+            self._gfxQueuedFrames += sum(
+                1 for cmd_id, _flags, _payload in pdus[idx:]
+                if cmd_id == RDPGFX_CMDID_ENDFRAME
+            )
+
         while idx < len(pdus):
             cmdId, flags, payload = pdus[idx]
+            if cmdId == RDPGFX_CMDID_ENDFRAME:
+                self._gfxQueuedFrames = max(0, self._gfxQueuedFrames - 1)
             self._processRdpgfxPdu(cmdId, flags, payload)
             idx += 1
             if cmdId == RDPGFX_CMDID_ENDFRAME and idx < len(pdus):
                 from twisted.internet import reactor
-                reactor.callLater(0, self._processGfxPduQueue, pdus, idx)
+                reactor.callLater(0, self._processGfxPduQueue, pdus, idx, True)
                 return
 
     def _processRdpgfxPdu(self, cmdId, flags, payload):
@@ -694,6 +713,7 @@ class DrdynvcLayer(LayerAutomata):
         self._surfaces.clear()
         self._surfaceData.clear()
         self._surfaceOutputMap.clear()
+        self._surfaceOutputScale.clear()
         self._gfxCache.clear()
         # Reset RFX Progressive decoder state
         self._rfxDecoder.reset()
@@ -742,6 +762,7 @@ class DrdynvcLayer(LayerAutomata):
         self._surfaces.pop(surfaceId, None)
         self._surfaceData.pop(surfaceId, None)
         self._surfaceOutputMap.pop(surfaceId, None)
+        self._surfaceOutputScale.pop(surfaceId, None)
         log.debug("RDPGFX: DELETE_SURFACE id=%d" % surfaceId)
 
     def _onMapSurfaceToOutput(self, payload):
@@ -752,6 +773,7 @@ class DrdynvcLayer(LayerAutomata):
         outputOriginX = struct.unpack_from('<I', payload, 4)[0]
         outputOriginY = struct.unpack_from('<I', payload, 8)[0]
         self._surfaceOutputMap[surfaceId] = (outputOriginX, outputOriginY)
+        self._surfaceOutputScale.pop(surfaceId, None)
         log.debug("RDPGFX: MAP_SURFACE_TO_OUTPUT id=%d -> (%d,%d)" %
                  (surfaceId, outputOriginX, outputOriginY))
 
@@ -918,9 +940,7 @@ class DrdynvcLayer(LayerAutomata):
             bitmapData = row * h
             # Update surface buffer so cache operations see the fill
             self._blitToSurface(surfaceId, left, top, w, h, bitmapData)
-            if surfaceId in self._surfaceOutputMap:
-                ox, oy = self._surfaceOutputMap[surfaceId]
-                self._deliverBitmap(ox + left, oy + top, w, h, 32, bitmapData)
+            self._deliverMappedBitmap(surfaceId, left, top, w, h, bitmapData)
 
     def _onSurfaceToSurface(self, payload):
         """SURFACE_TO_SURFACE: srcSurfaceId(2) + destSurfaceId(2) + rcSrc(8) + destPtsCount(2) + destPts"""
@@ -964,8 +984,6 @@ class DrdynvcLayer(LayerAutomata):
                         src_data[dst_off:dst_off + row_bytes] = row_data.tobytes() if isinstance(row_data, np.ndarray) else row_data
 
         is_mapped = dstId in self._surfaceOutputMap
-        if is_mapped:
-            ox, oy = self._surfaceOutputMap[dstId]
         offset = 14
         for _ in range(destPtsCount):
             if offset + 4 > len(payload):
@@ -975,7 +993,8 @@ class DrdynvcLayer(LayerAutomata):
 
             self._blitToSurface(dstId, destX, destY, w, h, src_data)
             if is_mapped:
-                self._deliverBitmap(ox + destX, oy + destY, w, h, 32, bytes(src_data))
+                self._deliverMappedBitmap(
+                    dstId, destX, destY, w, h, bytes(src_data))
 
     def _onMapSurfaceToScaledOutput(self, payload):
         """MAPSURFACETOSCALEDOUTPUT: surfaceId(2) + reserved(2) + outputOriginX(4) + outputOriginY(4) + targetWidth(4) + targetHeight(4)"""
@@ -984,7 +1003,11 @@ class DrdynvcLayer(LayerAutomata):
         surfaceId = struct.unpack_from('<H', payload, 0)[0]
         outputOriginX = struct.unpack_from('<I', payload, 4)[0]
         outputOriginY = struct.unpack_from('<I', payload, 8)[0]
+        targetWidth, targetHeight = struct.unpack_from('<II', payload, 12)
+        if surfaceId not in self._surfaces or targetWidth == 0 or targetHeight == 0:
+            return
         self._surfaceOutputMap[surfaceId] = (outputOriginX, outputOriginY)
+        self._surfaceOutputScale[surfaceId] = (targetWidth, targetHeight)
 
     def _renderCaVideo(self, surfaceId, left, top, width, height, data):
         """Decode CaVideo (0x0003) RFX tile data onto surface (WTS1)."""
@@ -1000,7 +1023,6 @@ class DrdynvcLayer(LayerAutomata):
                 return
             if surfaceId not in self._surfaceOutputMap:
                 return
-            ox, oy = self._surfaceOutputMap[surfaceId]
             # Numpy view of surface for fast extraction
             try:
                 surf_arr = surfBuf.reshape(sh, sw * 4)
@@ -1014,7 +1036,8 @@ class DrdynvcLayer(LayerAutomata):
                         region = self._extractRegionFallback(surfBuf, sw, rx, ry, rw, rh)
                 else:
                     region = self._extractRegionFallback(surfBuf, sw, rx, ry, rw, rh)
-                self._deliverBitmap(ox + rx, oy + ry, rw, rh, 32, region)
+                self._deliverMappedBitmap(
+                    surfaceId, rx, ry, rw, rh, region)
         except Exception as e:
             log.warning("RDPGFX: CaVideo RFX decode error: %s" % e)
 
@@ -1109,16 +1132,17 @@ class DrdynvcLayer(LayerAutomata):
             self._avcSoftResetCount = 0   # reset soft-reset counter on success
             self._blitToSurface(surfaceId, left, top, width, height, bgra_arr)
             if surfaceId in self._surfaceOutputMap:
-                ox, oy = self._surfaceOutputMap[surfaceId]
-                if self._gfxSurfaceCallback is not None:
+                if (self._gfxSurfaceCallback is not None and
+                        surfaceId not in self._surfaceOutputScale):
+                    ox, oy = self._surfaceOutputMap[surfaceId]
                     surfInfo = self._surfaces.get(surfaceId)
                     surfBuf = self._surfaceData.get(surfaceId)
                     if surfInfo is not None and surfBuf is not None:
                         self._gfxSurfaceCallback(ox + left, oy + top, width, height,
                                                  surfBuf, surfInfo[0], left, top)
                         return
-                self._deliverBitmap(ox + left, oy + top, width, height, 32,
-                                    bgra_arr.tobytes())
+                self._deliverMappedBitmap(
+                    surfaceId, left, top, width, height, bgra_arr.tobytes())
         except Exception as e:
             log.warning("RDPGFX: AVC420 decode error: %s" % e)
             self._onAvcNoOutput()
@@ -1164,16 +1188,17 @@ class DrdynvcLayer(LayerAutomata):
             self._avcSoftResetCount = 0   # reset soft-reset counter on success
             self._blitToSurface(surfaceId, left, top, width, height, bgra_arr)
             if surfaceId in self._surfaceOutputMap:
-                ox, oy = self._surfaceOutputMap[surfaceId]
-                if self._gfxSurfaceCallback is not None:
+                if (self._gfxSurfaceCallback is not None and
+                        surfaceId not in self._surfaceOutputScale):
+                    ox, oy = self._surfaceOutputMap[surfaceId]
                     surfInfo = self._surfaces.get(surfaceId)
                     surfBuf = self._surfaceData.get(surfaceId)
                     if surfInfo is not None and surfBuf is not None:
                         self._gfxSurfaceCallback(ox + left, oy + top, width, height,
                                                  surfBuf, surfInfo[0], left, top)
                         return
-                self._deliverBitmap(ox + left, oy + top, width, height, 32,
-                                    bgra_arr.tobytes())
+                self._deliverMappedBitmap(
+                    surfaceId, left, top, width, height, bgra_arr.tobytes())
         except Exception as e:
             log.warning("RDPGFX: AVC444 decode error: %s" % e)
             self._onAvcNoOutput()
@@ -1278,8 +1303,8 @@ class DrdynvcLayer(LayerAutomata):
         self._blitToSurface(surfaceId, left, top, width, height, raw)
 
         if surfaceId in self._surfaceOutputMap:
-            ox, oy = self._surfaceOutputMap[surfaceId]
-            self._deliverBitmap(ox + left, oy + top, width, height, bpp, bytes(raw))
+            self._deliverMappedBitmap(
+                surfaceId, left, top, width, height, bytes(raw))
 
     # ---------------------------------------------------------------
     # Planar codec (0x0004) — ported from grdp decodePlanar
@@ -1290,8 +1315,8 @@ class DrdynvcLayer(LayerAutomata):
         out = self._decodePlanar(data, width, height)
         self._blitToSurface(surfaceId, left, top, width, height, out)
         if surfaceId in self._surfaceOutputMap:
-            ox, oy = self._surfaceOutputMap[surfaceId]
-            self._deliverBitmap(ox + left, oy + top, width, height, 32, bytes(out))
+            self._deliverMappedBitmap(
+                surfaceId, left, top, width, height, bytes(out))
 
     def _decodePlanar(self, data, w, h):
         """Decode one Planar-codec bitmap; returns BGRA bytearray (w*h*4)."""
@@ -1435,8 +1460,8 @@ class DrdynvcLayer(LayerAutomata):
             return
         self._blitToSurface(surfaceId, left, top, width, height, out)
         if surfaceId in self._surfaceOutputMap:
-            ox, oy = self._surfaceOutputMap[surfaceId]
-            self._deliverBitmap(ox + left, oy + top, width, height, 32, bytes(out))
+            self._deliverMappedBitmap(
+                surfaceId, left, top, width, height, bytes(out))
 
     def _resetClearCodecVBar(self):
         self._ccVBarStorage = [None] * 32768
@@ -1844,8 +1869,6 @@ class DrdynvcLayer(LayerAutomata):
         surfW = surfInfo[0]
         surfH = surfInfo[1]
         is_mapped = surfaceId in self._surfaceOutputMap
-        if is_mapped:
-            ox, oy = self._surfaceOutputMap[surfaceId]
 
         # Numpy views for fast blit
         try:
@@ -1866,7 +1889,8 @@ class DrdynvcLayer(LayerAutomata):
 
             self._blitToSurface(surfaceId, dx, dy, cw, ch, cdata)
             if is_mapped:
-                self._deliverBitmap(ox + dx, oy + dy, cw, ch, 32, bytes(cdata))
+                self._deliverMappedBitmap(
+                    surfaceId, dx, dy, cw, ch, bytes(cdata))
 
         first_coords = ", ".join("(%d,%d)" % (dx, dy) for dx, dy in dest_coords[:5])
         log.debug("RDPGFX: CACHETOSURFACE slot=%d surf=%d points=%d %dx%d first=[%s]%s" %
@@ -1902,7 +1926,6 @@ class DrdynvcLayer(LayerAutomata):
         if surfInfo is None or surfBuf is None:
             return
         surfW, surfH, _ = surfInfo
-        ox, oy = self._surfaceOutputMap[surfaceId]
 
         # Numpy view of surface for fast region extraction fallback
         try:
@@ -1913,7 +1936,9 @@ class DrdynvcLayer(LayerAutomata):
         for (rx, ry, rw, rh) in rects:
             if rw <= 0 or rh <= 0:
                 continue
-            if self._gfxSurfaceCallback is not None:
+            if (self._gfxSurfaceCallback is not None and
+                    surfaceId not in self._surfaceOutputScale):
+                ox, oy = self._surfaceOutputMap[surfaceId]
                 self._gfxSurfaceCallback(ox + rx, oy + ry, rw, rh,
                                          surfBuf, surfW, rx, ry)
             elif surf_arr is not None:
@@ -1921,10 +1946,81 @@ class DrdynvcLayer(LayerAutomata):
                     region = surf_arr[ry:ry + rh, rx * 4:(rx + rw) * 4].tobytes()
                 except (ValueError, IndexError):
                     region = self._extractRegionFallback(surfBuf, surfW, rx, ry, rw, rh)
-                self._deliverBitmap(ox + rx, oy + ry, rw, rh, 32, region)
+                self._deliverMappedBitmap(
+                    surfaceId, rx, ry, rw, rh, region)
             else:
                 region = self._extractRegionFallback(surfBuf, surfW, rx, ry, rw, rh)
-                self._deliverBitmap(ox + rx, oy + ry, rw, rh, 32, region)
+                self._deliverMappedBitmap(
+                    surfaceId, rx, ry, rw, rh, region)
+
+    def _mappedOutputRect(self, surfaceId, left, top, width, height):
+        mapping = self._surfaceOutputMap.get(surfaceId)
+        surfInfo = self._surfaces.get(surfaceId)
+        if mapping is None or surfInfo is None or width <= 0 or height <= 0:
+            return None
+
+        ox, oy = mapping
+        scale = self._surfaceOutputScale.get(surfaceId)
+        if scale is None or scale == (surfInfo[0], surfInfo[1]):
+            return ox + left, oy + top, width, height
+
+        targetW, targetH = scale
+        surfW, surfH, _ = surfInfo
+        if surfW <= 0 or surfH <= 0:
+            return None
+        # Use ceil boundaries so every destination pixel whose nearest-neighbor
+        # source lies in this update rectangle is included exactly once.
+        dstLeft = ox + (left * targetW + surfW - 1) // surfW
+        dstTop = oy + (top * targetH + surfH - 1) // surfH
+        dstRight = ox + ((left + width) * targetW + surfW - 1) // surfW
+        dstBottom = oy + ((top + height) * targetH + surfH - 1) // surfH
+        return dstLeft, dstTop, max(0, dstRight - dstLeft), max(0, dstBottom - dstTop)
+
+    def _deliverMappedBitmap(self, surfaceId, left, top, width, height, data):
+        """Scale and deliver one surface-coordinate bitmap update."""
+        rect = self._mappedOutputRect(surfaceId, left, top, width, height)
+        if rect is None:
+            return
+        dstX, dstY, dstW, dstH = rect
+        if dstW <= 0 or dstH <= 0:
+            return
+
+        if dstW == width and dstH == height:
+            self._deliverBitmap(dstX, dstY, dstW, dstH, 32, data)
+            return
+        if dstW * dstH > ZGFX_MAX_OUTPUT_SIZE // 4:
+            log.warning("RDPGFX: scaled update for surface %d exceeds output limit"
+                        % surfaceId)
+            return
+
+        try:
+            src = np.frombuffer(data, dtype=np.uint8).reshape(height, width, 4)
+            ox, oy = self._surfaceOutputMap[surfaceId]
+            targetW, targetH = self._surfaceOutputScale[surfaceId]
+            surfW, surfH, _ = self._surfaces[surfaceId]
+            x_indices = (
+                np.arange(dstX - ox, dstX - ox + dstW, dtype=np.intp)
+                * surfW // targetW - left
+            )
+            y_indices = (
+                np.arange(dstY - oy, dstY - oy + dstH, dtype=np.intp)
+                * surfH // targetH - top
+            )
+            if (x_indices.min() < 0 or x_indices.max() >= width or
+                    y_indices.min() < 0 or y_indices.max() >= height):
+                raise IndexError("scaled source coordinates outside update")
+            scaled = np.ascontiguousarray(src[y_indices[:, None], x_indices[None, :]])
+        except (ValueError, IndexError):
+            log.warning("RDPGFX: failed to scale surface %d update" % surfaceId)
+            return
+
+        if self._gfxSurfaceCallback is not None:
+            scaled_bytes = scaled.tobytes()
+            self._gfxSurfaceCallback(
+                dstX, dstY, dstW, dstH, scaled_bytes, dstW, 0, 0)
+        elif self._gfxCallback is not None:
+            self._deliverBitmap(
+                dstX, dstY, dstW, dstH, 32, scaled.tobytes())
 
     def _extractRegionFallback(self, surfBuf, surfW, rx, ry, rw, rh):
         """Row-by-row region extraction fallback."""
@@ -1954,10 +2050,10 @@ class DrdynvcLayer(LayerAutomata):
         """Send RDPGFX FRAME_ACKNOWLEDGE PDU."""
         if self._gfxChannelId is None:
             return
-        # Flow control: report queueDepth to the server so it paces frame rate
-        # and encoding quality to match client decoding capacity, preventing
-        # audio starvation and choppy video playback (MS-RDPEGFX 2.2.2.8).
-        queueDepth = self._queueDepthHint
+        # Report the frames still queued behind this acknowledgement.  The
+        # previous fixed hint continuously told the server that a backlog of
+        # 15 frames existed even when decoding was synchronous.
+        queueDepth = self._gfxQueuedFrames
         ackPayload = struct.pack('<III', queueDepth, frameId, self._totalFramesDecoded)
         pduLen = 8 + len(ackPayload)
         gfxPdu = struct.pack('<HHI', RDPGFX_CMDID_FRAMEACKNOWLEDGE, 0, pduLen)
@@ -2030,7 +2126,6 @@ class DrdynvcLayer(LayerAutomata):
             # Non-AVC: v8.0 only + THINCLIENT, matching grdp's thin-client path.
             capsSets.append(struct.pack('<III', RDPGFX_CAPVERSION_8, 4,
                                         RDPGFX_CAPS_FLAG_THINCLIENT |
-                                        RDPGFX_CAPS_FLAG_SMALL_CACHE |
                                         RDPGFX_CAPS_FLAG_AVC_DISABLED))
 
         capsPayload = struct.pack('<H', len(capsSets))
