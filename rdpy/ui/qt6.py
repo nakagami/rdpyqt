@@ -288,6 +288,7 @@ class RDPClientQt(RDPClientObserver, QAdaptor):
         if widget is not None:
             self._widget = widget
             self._widget.setAdaptor(self)
+            self._widget.setRemoteSize(width, height)
         else:
             self._widget = QRemoteDesktop(width, height, self)
         self._pointerCache = {}
@@ -843,6 +844,7 @@ class QRemoteDesktop(QtWidgets.QWidget):
     def _scheduleFlush(self):
         """Slot on Qt main thread – start a 0 ms timer so the flush runs
         after any already-queued events (mouse/keyboard) are processed."""
+        self.resyncSizeIfNeeded()
         if not self._updateFlushTimer.isActive():
             self._updateFlushTimer.start()
 
@@ -893,9 +895,38 @@ class QRemoteDesktop(QtWidgets.QWidget):
         @param height: {int} height of widget
         """
         self._programmaticResize = True
+        self.setRemoteSize(width, height)
+        QtWidgets.QWidget.resize(self, width, height)
+
+    def setRemoteSize(self, width, height):
         self._remoteWidth = width
         self._remoteHeight = height
-        QtWidgets.QWidget.resize(self, width, height)
+
+    def fitToAvailableScreen(self, width, height):
+        """
+        Fit the outer window to the available screen while keeping the RDP
+        size equal to the resulting client area.
+        """
+        screen = self.screen() or QtWidgets.QApplication.primaryScreen()
+        if screen is None:
+            self.resize(width, height)
+            return
+
+        available = screen.availableGeometry()
+        frame = self.frameGeometry()
+        client = self.geometry()
+        frame_width = max(0, frame.width() - client.width())
+        frame_height = max(0, frame.height() - client.height())
+        client_width = max(1, min(width, available.width() - frame_width))
+        client_height = max(1, min(height, available.height() - frame_height))
+        if (self.width(), self.height()) != (client_width, client_height):
+            self.resize(client_width, client_height)
+
+        frame = self.frameGeometry()
+        self.move(
+            available.x() + max(0, (available.width() - frame.width()) // 2),
+            available.y() + max(0, (available.height() - frame.height()) // 2),
+        )
 
     def resizeEvent(self, event):
         """
@@ -939,6 +970,18 @@ class QRemoteDesktop(QtWidgets.QWidget):
             w, h = self._pendingSize
             self._pendingSize = None
             self._adaptor.onResizeRequest(w, h)
+
+    def resyncSizeIfNeeded(self):
+        """
+        Reconcile a startup window-manager resize that happened before the
+        first frame and therefore while resize reconnects were suppressed.
+        """
+        size = (self.width(), self.height())
+        if not self._adaptor or size == (self._remoteWidth, self._remoteHeight):
+            return
+        self._pendingSize = size
+        if not self._resizeTimer.isActive():
+            self._resizeTimer.start(500)
 
     @QtCore.pyqtSlot(object)
     def _applyCursor(self, cursor):

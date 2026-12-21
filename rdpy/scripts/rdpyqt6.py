@@ -334,8 +334,6 @@ def main():
     log.info("keyboard type set to %s" % keyboardType)
     log.info("keyboard layout set to %s" % keyboardLayout)
 
-    factory = RDPClientQtFactory(app, width, height, username, password, domain, keyboardType, keyboardLayout, "nego", swap_alt_meta, disable_avc444)
-
     # Pre-create the Qt invoker on the Qt main thread so the _QtInvoker QObject
     # lives on the Qt main thread.  If created lazily from the Twisted thread it
     # would be owned by that thread and QueuedConnection would not dispatch to Qt.
@@ -346,6 +344,12 @@ def main():
     initial_widget = QRemoteDesktop(width, height, None)
     initial_widget.setWindowTitle('rdpyqt6')
     initial_widget.show()
+    app.processEvents()
+    initial_widget.fitToAvailableScreen(width, height)
+    app.processEvents()
+    width, height = initial_widget.width(), initial_widget.height()
+
+    factory = RDPClientQtFactory(app, width, height, username, password, domain, keyboardType, keyboardLayout, "nego", swap_alt_meta, disable_avc444)
     factory._w = initial_widget
 
     reactor.connectTCP(ip, int(port), factory)
